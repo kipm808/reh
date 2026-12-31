@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 eframe = "0.28"
-rfd = "0.14"
+rfd = "0.15"
 cpal = "0.15"
 symphonia = { version = "0.5", features = ["all"] }
 signalsmith-stretch = "0.1"

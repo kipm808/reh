@@ -53,6 +53,8 @@ jobs:
           if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
             # Try to find the path dynamically, fallback to common version path
             export LIBCLANG_PATH=$(llvm-config --libdir || echo "/usr/lib/llvm-14/lib")
+            # aubio builds with -std=c99, which hides strncasecmp; GCC 14+ makes that an error
+            export CFLAGS="-D_DEFAULT_SOURCE"
           elif [ "${{ matrix.os }}" = "macos-latest" ]; then
             export LIBCLANG_PATH="/opt/homebrew/opt/llvm/lib"
           elif [ "${{ matrix.os }}" = "windows-latest" ]; then
