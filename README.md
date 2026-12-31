@@ -55,6 +55,7 @@ cargo run --release
 | :--- | :--- |
 | **cpal** | Manages cross-platform audio device enumeration and low-latency output stream handling. |
 | **symphonia** | Handles media probing and decoding of various audio formats into raw PCM data. |
+| **rubato** | Resamples each decoded file to the output device's sample rate at load time, so playback speed and pitch are correct. |
 | **signalsmith-stretch** | Provides the DSP engine for real-time time-stretching and pitch-shifting. |
 | **egui / eframe** | The immediate-mode GUI framework used for the hardware-accelerated interface and waveform rendering. |
 | **crossbeam-channel** | Facilitates high-performance, thread-safe message passing of parameter updates (speed/pitch) to the audio thread. |
@@ -121,6 +122,14 @@ cp target/release/reh into a directory in your $PATH
 - **Cmd + Drag Loop Edge**: Move the entire loop window while maintaining its current width.
 - **Double Click**: Automatically create a 1-bar loop at the clicked beat.
 - **Triple Click**: Automatically create a 2-bar loop at the clicked beat.
+
+### Volume Slider
+- **Range**: -30 dB to +12 dB, in 0.5 dB steps. Tick marks are drawn every 6 dB, with a longer tick at 0 dB.
+- **Default**: 0 dB plays the file at its recorded level.
+- **Double Click**: Reset the volume to 0 dB.
+- **Value Box**: Click the dB value to type an exact level.
+- **Clipping**: Boosted output is limited to full scale, so peaks pushed over 0 dBFS are clipped. Lower the volume if loud passages sound harsh.
+- **Quiet Playback**: If reh is much quieter than other players at 0 dB, check its per-app level in the system sound settings. The sound server remembers that level separately from the slider.
 
 ### Audio Seek Behavior
 - **Auto-Mute**: The audio is automatically silenced during any active seeking, scrubbing, or arrow-key navigation to prevent audio artifacts.

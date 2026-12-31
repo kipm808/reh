@@ -1,4 +1,6 @@
+use audioadapter_buffers::direct::InterleavedSlice;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rubato::{Fft, FixedSync, Resampler};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 use rfd::FileDialog;
@@ -22,6 +24,7 @@ struct AppState {
     waveform: Vec<f32>,
     beat_markers: Vec<usize>,
     bpm: f32,
+    rms: f32,
 }
 
 struct AudioControls {
@@ -53,12 +56,88 @@ enum ParamUpdate {
     Pitch(f32),
 }
 
+/// Resample interleaved audio from `from_rate` to `to_rate`.
+fn resample(pcm: Vec<f32>, channels: usize, from_rate: u32, to_rate: u32) -> Vec<f32> {
+    if from_rate == to_rate || pcm.is_empty() || channels == 0 {
+        return pcm;
+    }
+    let frames = pcm.len() / channels;
+    let mut resampler = match Fft::<f32>::new(
+        from_rate as usize,
+        to_rate as usize,
+        1024,
+        channels,
+        FixedSync::Input,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("resampler setup failed: {}", e);
+            return pcm;
+        }
+    };
+    let out_frames = resampler.process_all_needed_output_len(frames);
+    let mut out = vec![0.0f32; out_frames * channels];
+    let result = {
+        let input = InterleavedSlice::new(&pcm, channels, frames).unwrap();
+        let mut output = InterleavedSlice::new_mut(&mut out, channels, out_frames).unwrap();
+        resampler.process_all_into_buffer(&input, &mut output, frames, None)
+    };
+    match result {
+        Ok((_, produced)) => {
+            out.truncate(produced * channels);
+            out
+        }
+        Err(e) => {
+            eprintln!("resampling failed: {}", e);
+            pcm
+        }
+    }
+}
+
+/// Draw tick marks under a horizontal slider added with `ui.add`. Each tick is
+/// (position along the rail from 0.0 to 1.0, label, long); an empty label draws no text.
+fn draw_slider_ticks(ui: &egui::Ui, slider: &egui::Response, ticks: &[(f32, String, bool)]) {
+    // Matches egui's slider layout: the rail is slider_width wide
+    // and the handle centre stops thickness / 2.5 from each end.
+    let thickness = ui
+        .text_style_height(&egui::TextStyle::Body)
+        .max(ui.spacing().interact_size.y);
+    let inset = thickness / 2.5;
+    let left = slider.rect.left() + inset;
+    let right = slider.rect.left() + ui.spacing().slider_width - inset;
+    let y = slider.rect.center().y + thickness / 2.0;
+    let stroke = ui.visuals().widgets.noninteractive.fg_stroke;
+    let font = egui::FontId::proportional(10.0);
+    let painter = ui.painter();
+    for (t, label, long) in ticks {
+        let x = egui::lerp(left..=right, *t);
+        let len = if *long { 7.0 } else { 4.0 };
+        painter.line_segment([egui::pos2(x, y), egui::pos2(x, y + len)], stroke);
+        if !label.is_empty() {
+            painter.text(
+                egui::pos2(x, y + len + 1.0),
+                egui::Align2::CENTER_TOP,
+                label,
+                font.clone(),
+                stroke.color,
+            );
+        }
+    }
+}
+
+/// Position of `value` along a logarithmic slider spanning `min..=max`.
+fn log_position(value: f32, min: f32, max: f32) -> f32 {
+    (value / min).ln() / (max / min).ln()
+}
+
 struct PlayerApp {
     state: Arc<Mutex<AppState>>,
     controls: Arc<AudioControls>,
     dragging_marker: Option<bool>,
     _stream: Option<cpal::Stream>,
     tx: Sender<ParamUpdate>,
+    output_rate: u32,
+    output_channels: u16,
 }
 
 impl PlayerApp {
@@ -85,6 +164,7 @@ impl PlayerApp {
             waveform: Vec::new(),
             beat_markers: Vec::new(),
             bpm: 0.0,
+            rms: 0.0,
         }));
 
         let mut app = Self {
@@ -93,12 +173,14 @@ impl PlayerApp {
             dragging_marker: None,
             _stream: None,
             tx,
+            output_rate: 44100,
+            output_channels: 2,
         };
 
+        app.start_playback(rx);
         if let Some(path) = initial_path {
             app.load_audio_file(path);
         }
-        app.start_playback(rx);
         app
     }
 
@@ -108,6 +190,7 @@ impl PlayerApp {
         }
         let c = self.controls.clone();
         let s_ptr = self.state.clone();
+        let output_rate = self.output_rate;
 
         c.is_loading.store(true, Ordering::SeqCst);
         {
@@ -155,9 +238,15 @@ impl PlayerApp {
                 .make(&params, &Default::default())
                 .unwrap();
             let mut pcm = Vec::new();
+            // Container headers can disagree with the stream (iPhone voice memos
+            // say 2 channels for mono audio), so trust what the decoder produces.
+            let mut file_channels = params.channels.map(|c| c.count()).unwrap_or(2);
+            let mut file_rate = params.sample_rate.unwrap_or(44100);
 
             while let Ok(packet) = format.next_packet() {
                 if let Ok(decoded) = decoder.decode(&packet) {
+                    file_channels = decoded.spec().channels.count();
+                    file_rate = decoded.spec().rate;
                     let mut sb =
                         SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
                     sb.copy_interleaved_ref(decoded);
@@ -165,34 +254,26 @@ impl PlayerApp {
                 }
             }
 
-            if !pcm.is_empty() {
-                // 1. Calculate RMS (Average Power)
-                let square_sum: f32 = pcm.iter().map(|&s| s * s).sum();
-                let rms = (square_sum / pcm.len() as f32).sqrt().max(1e-6);
-
-                // 2. Target a standard "healthy" RMS (e.g., -14dB or ~0.2)
-                let target_rms = 0.2;
-                let gain_factor = target_rms / rms;
-
-                for sample in pcm.iter_mut() {
-                    // Apply gain
-                    let mut x = *sample * gain_factor;
-
-                    // 3. Light Limiting (Soft Knee Clipping)
-                    // This curve is linear until 0.7, then gently curves to 1.0
-                    if x.abs() > 0.7 {
-                        if x > 0.0 {
-                            x = 0.7 + (x - 0.7) / (1.0 + (x - 0.7).powi(2));
-                        } else {
-                            let x_abs = x.abs();
-                            x = -(0.7 + (x_abs - 0.7) / (1.0 + (x_abs - 0.7).powi(2)));
-                        }
-                    }
-
-                    // Final hard safety clamp
-                    *sample = x.clamp(-0.99, 0.99);
-                }
+            // Playback reads interleaved stereo, so convert other layouts here:
+            // mono is copied to both sides, channels beyond the first two are dropped.
+            let file_channels = file_channels.max(1);
+            if file_channels != 2 {
+                pcm = pcm
+                    .chunks_exact(file_channels)
+                    .flat_map(|f| [f[0], if file_channels > 1 { f[1] } else { f[0] }])
+                    .collect();
             }
+
+            // Playback runs at the output device's rate, so convert to it here
+            pcm = resample(pcm, 2, file_rate, output_rate);
+
+            // Calculate RMS (average power) for display; samples are left unchanged
+            let rms = if pcm.is_empty() {
+                0.0
+            } else {
+                let square_sum: f64 = pcm.iter().map(|&s| (s as f64) * (s as f64)).sum();
+                (square_sum / pcm.len() as f64).sqrt() as f32
+            };
 
             let mut waveform = Vec::new();
             let chunk_size = (pcm.len() / 1000).max(1);
@@ -201,8 +282,8 @@ impl PlayerApp {
             }
 
             let total_samples = pcm.len();
-            let sample_rate = params.sample_rate.unwrap_or(44100);
-            let channels = params.channels.map(|c| c.count()).unwrap_or(2);
+            let sample_rate = output_rate;
+            let channels = 2;
 
             let (beat_markers, bpm) = beats::detect_beats(&pcm, sample_rate, channels);
 
@@ -226,6 +307,7 @@ impl PlayerApp {
             s.waveform = waveform;
             s.beat_markers = beat_markers;
             s.bpm = bpm;
+            s.rms = rms;
 
             c.is_loading.store(false, Ordering::SeqCst);
         });
@@ -236,6 +318,14 @@ impl PlayerApp {
         let host = cpal::default_host();
         let device = host.default_output_device().expect("No output device");
         let config = device.default_output_config().unwrap().config();
+        self.output_rate = config.sample_rate.0;
+        self.output_channels = config.channels;
+        if config.channels != 2 {
+            eprintln!(
+                "warning: output device has {} channels, playback is only correct on stereo",
+                config.channels
+            );
+        }
 
         let mut stretchers: Vec<Stretch> = (0..config.channels as usize)
             .map(|_| Stretch::preset_default(1, config.sample_rate.0))
@@ -305,7 +395,8 @@ impl PlayerApp {
                             stretchers[ch]
                                 .process(&input_scratch[..input_frames_needed], &mut output_view);
                             for i in 0..output_frames {
-                                data[i * channels + ch] = output_scratch[i] * volume;
+                                data[i * channels + ch] =
+                                    (output_scratch[i] * volume).clamp(-1.0, 1.0);
                             }
                         }
                         c.cursor.store(
@@ -328,7 +419,7 @@ impl PlayerApp {
 
 impl eframe::App for PlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let (file_path, total_samples, sample_rate, channels, waveform, beat_markers, bpm) = {
+        let (file_path, total_samples, sample_rate, channels, waveform, beat_markers, bpm, rms) = {
             let s = self.state.lock().unwrap();
             (
                 s.file_path.clone(),
@@ -338,6 +429,7 @@ impl eframe::App for PlayerApp {
                 s.waveform.clone(),
                 s.beat_markers.clone(),
                 s.bpm,
+                s.rms,
             )
         };
 
@@ -649,6 +741,20 @@ impl eframe::App for PlayerApp {
                     total_samples as f32 / sample_div
                 ));
                 ui.label(format!("{:.1} BPM", bpm));
+                ui.label(format!(
+                    "RMS {:.3} ({:.1} dBFS)",
+                    rms,
+                    20.0 * rms.max(1e-6).log10()
+                ));
+                if self.output_channels != 2 {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        format!(
+                            "Output device has {} channels, playback is only correct on stereo",
+                            self.output_channels
+                        ),
+                    );
+                }
 
                 let full_width = ui.available_width();
 
@@ -827,45 +933,87 @@ impl eframe::App for PlayerApp {
 
                 ui.label("Speed");
                 let mut speed = f32::from_bits(self.controls.speed.load(Ordering::Relaxed));
-                if ui
-                    .add(
-                        egui::Slider::new(&mut speed, 0.25..=4.0)
-                            .logarithmic(true)
-                            .suffix("x")
-                            .max_decimals(1),
-                    )
-                    .changed()
-                {
+                let speed_response = ui.add(
+                    egui::Slider::new(&mut speed, 0.25..=4.0)
+                        .logarithmic(true)
+                        .suffix("x")
+                        .max_decimals(1),
+                );
+                if speed_response.changed() {
                     self.controls
                         .speed
                         .store(speed.to_bits(), Ordering::Relaxed);
                     let _ = self.tx.send(ParamUpdate::Speed(speed));
                 }
+                // Ticks at common practice speeds, longer at 1x
+                let speed_ticks: Vec<(f32, String, bool)> =
+                    [0.25f32, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0]
+                        .iter()
+                        .map(|&s| (log_position(s, 0.25, 4.0), format!("{}x", s), s == 1.0))
+                        .collect();
+                draw_slider_ticks(ui, &speed_response, &speed_ticks);
+                ui.add_space(20.0);
 
                 ui.label("Pitch");
                 let mut pitch = f32::from_bits(self.controls.pitch.load(Ordering::Relaxed));
-                if ui
-                    .add(
-                        egui::Slider::new(&mut pitch, 0.5..=2.0)
-                            .logarithmic(true)
-                            .suffix("x"),
-                    )
-                    .changed()
-                {
+                let pitch_response = ui.add(
+                    egui::Slider::new(&mut pitch, 0.5..=2.0)
+                        .logarithmic(true)
+                        .suffix("x"),
+                );
+                if pitch_response.changed() {
                     self.controls
                         .pitch
                         .store(pitch.to_bits(), Ordering::Relaxed);
                     let _ = self.tx.send(ParamUpdate::Pitch(pitch));
                 }
+                // A tick every semitone, labelled every 3, longer at no shift.
+                // The range is one octave each way, so semitone st sits at (st + 12) / 24.
+                let pitch_ticks: Vec<(f32, String, bool)> = (-12..=12)
+                    .map(|st: i32| {
+                        let label = if st % 3 == 0 { format!("{:+} st", st) } else { String::new() };
+                        ((st + 12) as f32 / 24.0, label, st == 0)
+                    })
+                    .collect();
+                draw_slider_ticks(ui, &pitch_response, &pitch_ticks);
+                ui.add_space(20.0);
 
+                const VOLUME_MIN_DB: f32 = -30.0;
+                const VOLUME_MAX_DB: f32 = 12.0;
                 ui.label("Volume");
-                let mut vol = f32::from_bits(self.controls.volume.load(Ordering::Relaxed));
-                if ui
-                    .add(egui::Slider::new(&mut vol, 0.0..=2.0).max_decimals(1))
-                    .changed()
-                {
-                    self.controls.volume.store(vol.to_bits(), Ordering::Relaxed);
+                // The slider works in dB; playback uses the matching linear gain
+                let vol = f32::from_bits(self.controls.volume.load(Ordering::Relaxed));
+                let mut vol_db = 20.0 * vol.max(1e-6).log10();
+                let vol_response = ui.add(
+                    egui::Slider::new(&mut vol_db, VOLUME_MIN_DB..=VOLUME_MAX_DB)
+                        .step_by(0.5)
+                        .suffix(" dB"),
+                );
+                // Sliders only sense drags, so check for a double-click by hand
+                let reset = vol_response.hovered()
+                    && ui.input(|i| {
+                        i.pointer
+                            .button_double_clicked(egui::PointerButton::Primary)
+                    });
+                if reset {
+                    vol_db = 0.0;
                 }
+                if vol_response.changed() || reset {
+                    let gain = 10f32.powf(vol_db / 20.0);
+                    self.controls.volume.store(gain.to_bits(), Ordering::Relaxed);
+                }
+
+                // Tick marks every 6 dB, longer at 0 dB
+                let volume_ticks: Vec<(f32, String, bool)> =
+                    (VOLUME_MIN_DB as i32..=VOLUME_MAX_DB as i32)
+                        .step_by(6)
+                        .map(|db| {
+                            let t = (db as f32 - VOLUME_MIN_DB) / (VOLUME_MAX_DB - VOLUME_MIN_DB);
+                            (t, format!("{:+}", db), db == 0)
+                        })
+                        .collect();
+                draw_slider_ticks(ui, &vol_response, &volume_ticks);
+                ui.add_space(20.0);
 
                 ui.add_space(20.0);
                 ui.horizontal(|ui| {
@@ -916,7 +1064,7 @@ fn main() -> eframe::Result<()> {
         "Reh",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([550.0, 450.0])
+                .with_inner_size([550.0, 480.0])
                 .with_min_inner_size([300.0, 300.0]),
             ..Default::default()
         },
@@ -942,5 +1090,22 @@ mod tests {
         for &m in &markers {
             assert!(m < sample_rate);
         }
+    }
+
+    #[test]
+    fn test_resample_keeps_duration_and_pitch() {
+        let (from, to) = (44100u32, 48000u32);
+        let pcm: Vec<f32> = (0..from as usize)
+            .flat_map(|i| {
+                let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / from as f32).sin();
+                [s, s]
+            })
+            .collect();
+        let out = resample(pcm, 2, from, to);
+        let frames = out.len() / 2;
+        assert!((frames as i64 - to as i64).abs() < 100, "frames {}", frames);
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        let rising = left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!((rising as i64 - 440).abs() <= 2, "cycles {}", rising);
     }
 }

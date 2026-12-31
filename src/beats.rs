@@ -28,8 +28,14 @@ pub fn detect_beats(pcm: &[f32], sample_rate: u32, channels: usize) -> (Vec<usiz
         return (Vec::new(), 0.0);
     }
 
-    let start_frame = detect_silence(pcm, channels, 0.1);
-    let end_frame = detect_end(pcm, channels, 0.1);
+    // Loading used to boost every file to 0.2 RMS and trim at 0.1, so trim at
+    // half the file's own RMS to find the same start and end points.
+    let square_sum: f64 = pcm.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let file_rms = (square_sum / pcm.len() as f64).sqrt() as f32;
+    let threshold = file_rms * 0.5;
+
+    let start_frame = detect_silence(pcm, channels, threshold);
+    let end_frame = detect_end(pcm, channels, threshold);
 
     if start_frame >= end_frame {
         return (Vec::new(), 0.0);

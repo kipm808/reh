@@ -11,4 +11,6 @@ symphonia = { version = "0.5", features = ["all"] }
 signalsmith-stretch = "0.1"
 crossbeam-channel = "0.5.15"
 aubio = { version = "0.2.1", features = ["bindgen"] }
+rubato = "5.2"
+audioadapter-buffers = "5.1"
 
